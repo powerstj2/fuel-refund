@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.5';
+const APP_VERSION = '1.3.6';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -214,7 +214,7 @@ function getOcrWorker(onProgress) {
   ocrWorkerP._cb = onProgress;
   return ocrWorkerP;
 }
-async function prepForOcr(blob, crop) {
+async function prepForOcr(blob, crop, adaptive) {
   const img = await blobToImage(blob);
   const scale = Math.min(1, 3000 / Math.max(img.width, img.height)); // more detail helps narrow receipts in big photos
   let c = document.createElement('canvas');
@@ -243,6 +243,25 @@ async function prepForOcr(blob, crop) {
     }
   }
   const px = g.getImageData(0, 0, c.width, c.height); const d = px.data;
+  if (adaptive) {
+    // Faded thermal print: compare each pixel with its own neighborhood, so faint gray digits turn solid black.
+    const W = c.width, H = c.height, n = W * H, Y = new Float32Array(n);
+    for (let i = 0; i < n; i++) Y[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+    const S = new Float64Array((W + 1) * (H + 1)); // running sums for fast neighborhood averages
+    for (let y = 0; y < H; y++) { let s = 0; for (let x = 0; x < W; x++) { s += Y[y * W + x]; S[(y + 1) * (W + 1) + x + 1] = S[y * (W + 1) + x + 1] + s; } }
+    const r = Math.max(8, Math.round(W / 30));
+    for (let y = 0; y < H; y++) {
+      const y0 = Math.max(0, y - r), y1 = Math.min(H - 1, y + r);
+      for (let x = 0; x < W; x++) {
+        const x0 = Math.max(0, x - r), x1 = Math.min(W - 1, x + r);
+        const sum = S[(y1 + 1) * (W + 1) + x1 + 1] - S[y0 * (W + 1) + x1 + 1] - S[(y1 + 1) * (W + 1) + x0] + S[y0 * (W + 1) + x0];
+        const v = Y[y * W + x] < (sum / ((x1 - x0 + 1) * (y1 - y0 + 1))) * 0.85 ? 0 : 255;
+        const o = (y * W + x) * 4; d[o] = d[o + 1] = d[o + 2] = v;
+      }
+    }
+    g.putImageData(px, 0, 0);
+    return c;
+  }
   for (let i = 0; i < d.length; i += 4) {
     let y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
     y = (y - 128) * 1.5 + 128; // boost contrast for faded thermal paper
@@ -626,21 +645,29 @@ async function runOcr(blob) {
     if (!state.editing) return;
     let text = data.text;
     let p = parseReceipt(text);
-    // If anything is missing or doubtful, take a second look with the photo cropped to just the receipt, then keep the best of both.
-    const addrScore = (a) => (a ? 1 + (/^\d/.test(a) ? 2 : 0) + (/\b6[3-5]\d{3}\b/.test(a) ? 1 : 0) : 0);
-    const needMore = ['date', 'gallons', 'price', 'total'].some((k) => p[k] == null) || !p._agree || addrScore(p.address) < 4;
-    if (needMore) {
+    // If anything is missing or doubtful, take more looks at the photo prepared differently, and keep the best of each field.
+    // Look 2: cropped to the receipt, faint print darkened. Look 3: cropped only.
+    const split = (a) => { if (!a) return {}; const m = a.match(/^(\d[^,]*),\s*(.*)$/); return m ? { street: m[1], city: m[2] } : /^\d/.test(a) ? { street: a } : { city: a }; };
+    const needMore = (q) => ['date', 'gallons', 'price', 'total'].some((k) => q[k] == null) || !q._agree || !/^\d.*\b6[3-5]\d{3}\b/.test(q.address || '');
+    const texts = [text];
+    for (const [crop, adaptive] of [[true, true], [true, false]]) {
+      if (!needMore(p)) break;
       phase = 'Taking a closer look';
-      const second = await worker.recognize(await prepForOcr(blob, true));
+      const more = await worker.recognize(await prepForOcr(blob, crop, adaptive));
       if (!state.editing) return;
-      const t2 = second.data.text;
-      const p2 = parseReceipt(t2), both = parseReceipt(text + '\n' + t2);
-      const merged = { ...p2, ...p };                      // first read wins; the second fills gaps
-      if (both._agree && !p._agree) { merged.gallons = both.gallons; merged.price = both.price; merged.total = both.total; }
-      if (addrScore(p2.address) > addrScore(p.address)) merged.address = p2.address;
-      if (!p.date && both.date) merged.date = both.date;
-      p = merged; text += '\n----\n' + t2;
+      texts.push(more.data.text);
+      const p2 = parseReceipt(more.data.text), all = parseReceipt(texts.join('\n'));
+      const merged = { ...p2, ...p };                      // earlier reads win; later ones fill gaps
+      if (all._agree && !p._agree) { merged.gallons = all.gallons; merged.price = all.price; merged.total = all.total; merged._agree = true; }
+      // address: the street from whichever read has one, and the city with a ZIP if any read has it
+      const a = split(p.address), b = split(p2.address);
+      const street = a.street || b.street;
+      const city = (a.city && /\d{5}/.test(a.city)) || !b.city ? a.city : b.city;
+      if (street || city) merged.address = [street, city].filter(Boolean).join(', ');
+      if (!p.date && all.date) merged.date = all.date;
+      p = merged;
     }
+    text = texts.join('\n----\n');
     delete p._agree;
     state.editing.ocrText = text;
     const f = $('#edit-form'); const got = [];
