@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.3.3';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -347,13 +347,25 @@ function parseReceipt(text) {
   if (cityIdx >= 0) { const c = lines[cityIdx].match(cityZipRe); cityPart = `${titleCase(c[1].replace(/[\s,]+$/, '').trim())}, MO ${c[2]}`; }
   else {
     cityIdx = lines.findIndex((l) => cityLooseRe.test(l));
-    if (cityIdx >= 0) cityPart = `${titleCase(lines[cityIdx].match(cityLooseRe)[1].trim())}, MO`;
+    if (cityIdx >= 0) {
+      cityPart = `${titleCase(lines[cityIdx].match(cityLooseRe)[1].trim())}, MO`;
+      // ZIP printed on the next line, possibly misread ("BS262" for 65262)
+      const nextTok = (lines[cityIdx + 1] || '').split(' ')[0];
+      const zip = zipFix(nextTok);
+      if (zip) cityPart += ' ' + zip;
+    }
   }
   let streetIdx = -1, street = '';
   if (cityIdx >= 0) {
     for (let i = cityIdx; i >= Math.max(0, cityIdx - 2); i--) {
       const s = lines[i].match(/\b\d{1,6}\s+[A-Za-z][A-Za-z0-9 .'-]{2,}/);
-      if (s && !/(MO|MISSOURI)\s*\d{5}/i.test(s[0])) { street = titleCase(s[0].trim()); streetIdx = i; break; }
+      if (s && !/(MO|MISSOURI)\s*\d{5}/i.test(s[0])) {
+        // drop stray lowercase bits picked up next to an ALL-CAPS receipt line ("3259 COUNTY ROAD 2 y")
+        const toks = s[0].trim().split(' ');
+        const wordy = toks.filter((t) => /[A-Za-z]/.test(t));
+        if (wordy.filter((t) => !/[a-z]/.test(t)).length > wordy.length / 2) while (toks.length > 2 && /[a-z]/.test(toks[toks.length - 1])) toks.pop();
+        street = titleCase(toks.join(' ')); streetIdx = i; break;
+      }
     }
     if (cityPart.replace(/,? MO.*/, '').length >= 2) out.address = [street, cityPart].filter(Boolean).join(', ');
   } else {
@@ -380,6 +392,14 @@ function parseReceipt(text) {
   if (/DIESEL/.test(U)) out.fuel = 'diesel';
   else if (/UNLEAD|UNL\b|REGULAR|PREMIUM|SUPER|E10|E15|E85|MIDGRADE|PLUS/.test(U)) out.fuel = 'gasoline';
   return out;
+}
+/* A Missouri ZIP (63xxx-65xxx) that the reader may have garbled: S->5, B->8/6, O/Ø/@->0, I/l->1, Z->2, G->6. */
+function zipFix(tok) {
+  if (!tok || tok.length !== 5 || !/^[\dSBOØ@IlZG]{5}$/i.test(tok) || (tok.match(/\d/g) || []).length < 3) return null;
+  let z = tok.toUpperCase().replace(/S/g, '5').replace(/[OØ@]/g, '0').replace(/[IL]/g, '1').replace(/Z/g, '2').replace(/G/g, '6').replace(/B/g, '8');
+  if (z[0] !== '6') z = '6' + z.slice(1);                    // every Missouri ZIP starts with 6
+  if (!/[345]/.test(z[1])) return null;                      // ...and then 3, 4 or 5
+  return z;
 }
 function titleCase(s) {
   return s.toLowerCase().replace(/\b([a-z])/g, (c) => c.toUpperCase())

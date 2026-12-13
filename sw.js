@@ -1,5 +1,5 @@
 // Offline support: keeps the app's own files on the phone. Never touches your receipts.
-const CACHE = 'mofuel-v7';
+const CACHE = 'mofuel-v8';
 const ASSETS = [
   './', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'reminders.ics',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
