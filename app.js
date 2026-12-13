@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.3.2';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -146,7 +146,9 @@ function sameAddress(a, b) {
   if (x === y) return true;
   const nx = (x.match(/^\d+/) || [])[0], ny = (y.match(/^\d+/) || [])[0];
   const zx = (x.match(/\b\d{5}\b(?!.*\b\d{5}\b)/) || [])[0], zy = (y.match(/\b\d{5}\b(?!.*\b\d{5}\b)/) || [])[0];
-  if (nx && ny && nx !== ny) return false;            // different street numbers = different places
+  // A slashed zero is often read as 8 ("2288" for 2200): with the same ZIP, count those numbers as equal.
+  const z8 = (n) => n.replace(/8/g, '0');
+  if (nx && ny && nx !== ny && !(zx && zy && zx === zy && z8(nx) === z8(ny))) return false; // different street numbers = different places
   if (zx && zy && zx !== zy) return false;            // different ZIPs = different places
   if (!(nx && ny)) return dice(x, y) >= 0.9;
   // Same house number: compare just the street names ("GRANVILLE DR" vs "GRANVILE DR"), so 100 Main St ≠ 100 Elm St.
@@ -214,7 +216,7 @@ function getOcrWorker(onProgress) {
 }
 async function prepForOcr(blob) {
   const img = await blobToImage(blob);
-  const scale = Math.min(1, 2200 / Math.max(img.width, img.height));
+  const scale = Math.min(1, 3000 / Math.max(img.width, img.height)); // more detail helps narrow receipts in big photos
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
   const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
@@ -239,27 +241,37 @@ const BRANDS = [
   ["LOVE'S", "Love's"], ['LOVES TRAVEL', "Love's"], ['PILOT', 'Pilot'], ['FLYING J', 'Flying J'], ['SPEEDWAY', 'Speedway'], ['CIRCLE K', 'Circle K'],
   ['MOTOMART', 'MotoMart'], ['FAST LANE', 'Fastlane'], ['FASTLANE', 'Fastlane'], ['ZX ', 'ZX'], ['KWIK', 'Kwik'], ['BUC-EE', "Buc-ee's"],
   ['MAVERIK', 'Maverik'], ['7-ELEVEN', '7-Eleven'], ['BP ', 'BP'], ['SUNOCO', 'Sunoco'], ['ON THE RUN', 'On The Run'], ['GATE', 'Gate'],
+  ['CIRCLEK', 'Circle K'], ['INNER CIRCLE', 'Circle K'], ['CIRCLE ', 'Circle K'], // Circle K, when the "K" is misread
 ];
 
 function parseReceipt(text) {
   const out = {};
   const raw = text.replace(/\r/g, '');
-  const lines = raw.split('\n').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  // Many receipt printers slash their zeros (Ø), which the reader sees as O, @ or Ø. Inside number-like words, treat those as 0.
+  const zeroFix = (line) => line.split(/(\s+)/).map((tok) => (/\d/.test(tok) && /^[\dOoØ@$.,:\/\-#]+$/.test(tok) ? tok.replace(/[OoØ@]/g, '0') : tok)).join('');
+  const lines = raw.split('\n').map((s) => zeroFix(s.replace(/\s+/g, ' ').trim())).filter(Boolean);
   const U = lines.join('\n').toUpperCase();
   const today = todayStr();
   const fix = (s) => s.replace(/,/g, '.');
 
   // --- date ---
   const dates = [];
-  const tryDate = (y, m, d, idx) => {
+  const validDate = (y, m, d) => {
     y = +y; m = +m; d = +d; if (y < 100) y += 2000;
-    if (m < 1 || m > 12 || d < 1 || d > 31 || y < 2021) return;
+    if (m < 1 || m > 12 || d < 1 || d > 31 || y < 2021) return null;
     const s = `${y}-${pad(m)}-${pad(d)}`;
-    if (s > today) return;
-    dates.push([idx, s]);
+    return s > today ? null : s;
+  };
+  // A slashed 0 is also often read as 8 ("87/23/2826" for 07/23/2026): if a date is impossible, try 8 -> 0.
+  const variants = (s) => { const v = new Set([s, s.replace(/8/g, '0')]); for (let i = 0; i < s.length; i++) if (s[i] === '8') v.add(s.slice(0, i) + '0' + s.slice(i + 1)); return [...v]; };
+  const tryDate = (y, m, d, idx) => {
+    let s = validDate(y, m, d);
+    if (!s) outer: for (const yy of variants(String(y))) for (const mm of variants(String(m))) for (const dd of variants(String(d))) { s = validDate(yy, mm, dd); if (s) break outer; }
+    if (s) dates.push([idx, s]);
   };
   let m;
-  const r1 = /\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4}|\d{2})\b/g;
+  // also handles a date run into the time with no space: "7/23/202617:51"
+  const r1 = /(?:^|[^\d])(\d{1,2})[\/\-.](\d{1,2})[\/\-.](2\d{3}|\d{2}(?!\d))/g;
   while ((m = r1.exec(U))) tryDate(m[3], m[1], m[2], m.index);
   const r2 = /\b(20\d{2})[\/\-.](\d{1,2})[\/\-.](\d{1,2})\b/g;
   while ((m = r2.exec(U))) tryDate(m[1], m[2], m[3], m.index);
@@ -326,6 +338,29 @@ function parseReceipt(text) {
     if (out.total == null && out.gallons != null && out.price != null) out.total = round2(out.gallons * out.price);
   }
 
+  // --- address ---
+  // City + state + ZIP. Missouri ZIPs are 63xxx-65xxx; the city may run into "MO" ("WentzvilleMO 63385").
+  const cityZipRe = /([A-Za-z][A-Za-z .'-]*?)\s*,?\s*(?:MO|M0|MISSOURI)\.?,?\s*(6[3-5]\d{3})(?:-\d{4})?(?!\d)/i;
+  const cityLooseRe = /([A-Za-z][A-Za-z .'-]*?),?\s+(?:MO|MISSOURI)\b\.?/i;
+  let cityIdx = lines.findIndex((l) => cityZipRe.test(l));
+  let cityPart = '';
+  if (cityIdx >= 0) { const c = lines[cityIdx].match(cityZipRe); cityPart = `${titleCase(c[1].replace(/[\s,]+$/, '').trim())}, MO ${c[2]}`; }
+  else {
+    cityIdx = lines.findIndex((l) => cityLooseRe.test(l));
+    if (cityIdx >= 0) cityPart = `${titleCase(lines[cityIdx].match(cityLooseRe)[1].trim())}, MO`;
+  }
+  let streetIdx = -1, street = '';
+  if (cityIdx >= 0) {
+    for (let i = cityIdx; i >= Math.max(0, cityIdx - 2); i--) {
+      const s = lines[i].match(/\b\d{1,6}\s+[A-Za-z][A-Za-z0-9 .'-]{2,}/);
+      if (s && !/(MO|MISSOURI)\s*\d{5}/i.test(s[0])) { street = titleCase(s[0].trim()); streetIdx = i; break; }
+    }
+    if (cityPart.replace(/,? MO.*/, '').length >= 2) out.address = [street, cityPart].filter(Boolean).join(', ');
+  } else {
+    streetIdx = lines.findIndex((l) => /^\d{2,6}\s+[A-Za-z0-9 .]+\b(ST|AVE|RD|HWY|DR|BLVD|LN|PKWY|WAY|STREET|ROAD|HIGHWAY|ROUTE|RT|US)\b/i.test(l));
+    if (streetIdx >= 0) out.address = titleCase(lines[streetIdx]);
+  }
+
   // --- station ---
   for (const [k, name] of BRANDS) {
     if (U.includes(k)) {
@@ -336,23 +371,10 @@ function parseReceipt(text) {
     }
   }
   if (!out.station) {
-    const first = lines.find((l) => /[A-Za-z]{3,}/.test(l) && !/RECEIPT|WELCOME|THANK|DATE|TIME|^\d/.test(l.toUpperCase()));
-    if (first) out.station = titleCase(first.replace(/[^A-Za-z0-9&#' .-]/g, '').trim()).slice(0, 60);
-  }
-
-  // --- address ---
-  const cityIdx = lines.findIndex((l) => /[A-Za-z][A-Za-z .'-]+,?\s+(MO|MISSOURI)\b\.?\s*(\d{5})?/i.test(l));
-  if (cityIdx >= 0) {
-    const cityLine = lines[cityIdx].match(/[A-Za-z][A-Za-z .'-]*,?\s+(MO|MISSOURI)\b\.?\s*(\d{5}(-\d{4})?)?/i)[0];
-    let street = '';
-    for (let i = cityIdx; i >= Math.max(0, cityIdx - 2); i--) {
-      const s = lines[i].match(/\b\d{1,6}\s+[A-Za-z0-9 .'-]{3,}/);
-      if (s && !/(MO|MISSOURI)\s*\d{5}/i.test(s[0])) { street = s[0].trim(); break; }
-    }
-    out.address = titleCase([street, cityLine.trim()].filter(Boolean).join(', ')).replace(/\bMo\b\.?/, 'MO').replace(/\bMissouri\b/i, 'MO');
-  } else {
-    const s = lines.find((l) => /^\d{2,6}\s+[A-Za-z0-9 .]+\b(ST|AVE|RD|HWY|DR|BLVD|LN|PKWY|WAY|STREET|ROAD|HIGHWAY|ROUTE|RT|US)\b/i.test(l));
-    if (s) out.address = titleCase(s);
+    // The station's name is normally printed just above its street address. Leave it blank rather than guess from noise.
+    const above = streetIdx > 0 ? lines[streetIdx - 1] : '';
+    const name = above.replace(/\b\d{4,}\b/g, '').replace(/[^A-Za-z0-9&#' .-]/g, '').trim();
+    if (/[A-Za-z]{3,}/.test(name) && !/RECEIPT|WELCOME|THANK|ORDER|DATE|TIME/i.test(name)) out.station = titleCase(name).slice(0, 60);
   }
 
   if (/DIESEL/.test(U)) out.fuel = 'diesel';
@@ -457,7 +479,7 @@ function fillVehicleSelect(sel, chosen) {
   if (chosen) sel.value = chosen;
 }
 let pendingPhoto = null; // Blob not yet saved
-async function openEdit(r, photoBlob) {
+async function openEdit(r, photoBlob, ocrSource) {
   const isNew = !r;
   r = r || { id: uid(), date: todayStr(), vehicleId: state.settings.lastVehicle || (state.vehicles[0] && state.vehicles[0].id) || '' };
   state.editing = { ...r, isNew };
@@ -483,7 +505,7 @@ async function openEdit(r, photoBlob) {
   if (url) $('#edit-photo').src = url;
   updateEstimate();
   show('edit');
-  if (photoBlob) runOcr(photoBlob);
+  if (photoBlob) runOcr(ocrSource || photoBlob); // read the full-size original; store the smaller copy
 }
 function updateEstimate() {
   const f = $('#edit-form');
@@ -626,7 +648,7 @@ async function onPhotoChosen(ev) {
   if (!file) return;
   try {
     const blob = await compressPhoto(file);
-    openEdit(null, blob);
+    openEdit(null, blob, file);
   } catch (e) { toast(e.message); }
 }
 
