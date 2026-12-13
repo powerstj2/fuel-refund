@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -122,6 +122,65 @@ function splitAddress(a) {
 }
 const MAIL_TO = 'Taxation Division, PO Box 800, Jefferson City, MO 65105-0800';
 
+/* ---------------- keeping station addresses consistent ----------------
+   Addresses from earlier receipts are grouped into "places". A new address (read from a photo
+   or typed) that matches a place is swapped for the spelling you've already used. */
+const ADDR_WORDS = { DRIVE: 'DR', STREET: 'ST', ROAD: 'RD', AVENUE: 'AVE', AV: 'AVE', HIGHWAY: 'HWY', HIWAY: 'HWY', BOULEVARD: 'BLVD', LANE: 'LN',
+  PARKWAY: 'PKWY', COURT: 'CT', PLACE: 'PL', CIRCLE: 'CIR', TERRACE: 'TER', TRAIL: 'TRL', ROUTE: 'RT', RTE: 'RT', SUITE: 'STE',
+  NORTH: 'N', SOUTH: 'S', EAST: 'E', WEST: 'W', NORTHEAST: 'NE', NORTHWEST: 'NW', SOUTHEAST: 'SE', SOUTHWEST: 'SW', MISSOURI: 'MO', SAINT: 'ST', MOUNT: 'MT', FORT: 'FT' };
+function normAddr(a) {
+  return String(a || '').toUpperCase().replace(/(\d{5})-\d{4}/g, '$1').replace(/[^A-Z0-9 ]+/g, ' ')
+    .split(/\s+/).filter(Boolean).map((w) => ADDR_WORDS[w] || w).join(' ');
+}
+function bigrams(s) { const g = new Map(); const t = s.replace(/ /g, ''); for (let i = 0; i < t.length - 1; i++) { const k = t.slice(i, i + 2); g.set(k, (g.get(k) || 0) + 1); } return g; }
+function dice(a, b) {
+  if (!a || !b) return 0; if (a === b) return 1;
+  const A = bigrams(a), B = bigrams(b); let inter = 0, na = 0, nb = 0;
+  for (const v of A.values()) na += v; for (const v of B.values()) nb += v;
+  for (const [k, v] of A) if (B.has(k)) inter += Math.min(v, B.get(k));
+  return na + nb ? (2 * inter) / (na + nb) : 0;
+}
+function sameAddress(a, b) {
+  const x = normAddr(a), y = normAddr(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const nx = (x.match(/^\d+/) || [])[0], ny = (y.match(/^\d+/) || [])[0];
+  const zx = (x.match(/\b\d{5}\b(?!.*\b\d{5}\b)/) || [])[0], zy = (y.match(/\b\d{5}\b(?!.*\b\d{5}\b)/) || [])[0];
+  if (nx && ny && nx !== ny) return false;            // different street numbers = different places
+  if (zx && zy && zx !== zy) return false;            // different ZIPs = different places
+  if (!(nx && ny)) return dice(x, y) >= 0.9;
+  // Same house number: compare just the street names ("GRANVILLE DR" vs "GRANVILE DR"), so 100 Main St ≠ 100 Elm St.
+  const sa = streetName(a), sb = streetName(b);
+  // W Broadway and E Broadway are different places
+  const dir = (s) => (s.match(/(?:^| )(N|S|E|W|NE|NW|SE|SW)(?= |$)/g) || []).map((x) => x.trim()).join(' ');
+  if (dir(sa) && dir(sb) && dir(sa) !== dir(sb)) return false;
+  // one may include the city when typed without commas ("2200 Granville Dr Wentzville")
+  const d = sa && sb && (sa.startsWith(sb + ' ') || sb.startsWith(sa + ' ')) ? 1 : dice(sa, sb);
+  return zx && zy ? d >= 0.6 : d >= 0.8;
+}
+function streetName(a) {
+  const s = splitAddress(a).street || a;
+  return normAddr(s).replace(/^\d+\s*/, '').replace(/\s+MO(\s+\d{5})?$/, '').replace(/\s+\d{5}$/, '');
+}
+function mostCommon(map) { let best = null, n = -1; for (const [k, v] of map) if (v > n) { best = k; n = v; } return best; }
+function knownPlaces(excludeId) {
+  const places = [];
+  const rs = state.receipts.filter((r) => r.address && r.id !== excludeId).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  for (const r of rs) {
+    let p = places.find((pl) => sameAddress(pl.rep, r.address));
+    if (!p) { p = { rep: r.address, variants: new Map(), stations: new Map(), ids: [] }; places.push(p); }
+    p.variants.set(r.address, (p.variants.get(r.address) || 0) + 1);
+    if (r.station) p.stations.set(r.station, (p.stations.get(r.station) || 0) + 1);
+    p.ids.push(r.id);
+  }
+  for (const p of places) { p.address = mostCommon(p.variants); p.station = mostCommon(p.stations) || ''; p.count = p.ids.length; }
+  return places;
+}
+function matchPlace(address, excludeId) {
+  if (!address) return null;
+  return knownPlaces(excludeId).find((p) => sameAddress(p.address, address) || [...p.variants.keys()].some((v) => sameAddress(v, address))) || null;
+}
+
 function receiptIssues(r) {
   const out = [];
   if (!r.date) out.push('date');
@@ -211,28 +270,32 @@ function parseReceipt(text) {
   if (dates.length) out.date = dates.sort((a, b) => a[0] - b[0])[0][1];
 
   // --- gallons ---
-  const galCands = [];
-  const kw1 = /(GALLONS|GALLON|GALS|GAL|VOLUME|VOL|QTY|QUANTITY)\b[^0-9\n]{0,12}(\d{1,3}[.,]\d{1,3})/g;
-  while ((m = kw1.exec(U))) {
-    const before = U[m.index - 1] || ' ';
-    if (before === '/' || before === '@' || before === '$') continue; // "$3.19/GAL" is a price
-    galCands.push(+fix(m[2]));
-  }
+  // Strongest first: "20.432 Gallons @ $5.749/Gal" (Circle K and many others) gives both numbers at once.
+  const galCands = []; const priceCands = [];
+  const both = /(\d{1,3}[.,]\d{1,3})\s*(?:GALLONS|GALLON|GALS|GAL|G)\b\.?\s*[@X]\s*\$?\s*(\d[.,]\d{2,3})/g;
+  while ((m = both.exec(U))) { galCands.push(+fix(m[1])); priceCands.push(+fix(m[2])); }
+  // "12.345 GAL" / "12.345G": number right before the unit
   const kw2 = /(\d{1,3}[.,]\d{2,3})\s*(GALLONS|GALLON|GALS|GAL|G)\b/g;
   while ((m = kw2.exec(U))) galCands.push(+fix(m[1]));
-  const gal = galCands.find((g) => g >= 0.2 && g <= 300);
-  if (gal != null) out.gallons = gal;
+  // "GALLONS 12.345" / "VOLUME: 12.345": unit word, then the number (but never across "@" or "$", which start a price)
+  const kw1 = /(GALLONS|GALLON|GALS|GAL|VOLUME|VOL|QTY|QUANTITY)\b[^0-9\n@$]{0,12}(\d{1,3}[.,]\d{1,3})/g;
+  while ((m = kw1.exec(U))) {
+    const before = U[m.index - 1] || ' ';
+    if (before === '/') continue; // "$3.19/GAL" is a price
+    galCands.push(+fix(m[2]));
+  }
+  const gals = galCands.filter((g) => g >= 0.2 && g <= 300);
+  if (gals.length) out.gallons = gals[0];
 
   // --- price per gallon ---
-  const priceCands = [];
-  const p1 = /(PRICE\s*\/?\s*GAL|PRICE\s*\/?\s*G|PPG|UNIT PRICE|PRICE|PR\/G|\$\/G)\b[^0-9\n]{0,8}(\d[.,]\d{2,3})/g;
-  while ((m = p1.exec(U))) priceCands.push(+fix(m[2]));
   const p2 = /\$?\s*(\d[.,]\d{2,3})\s*\/\s*(GAL|G)\b/g;
   while ((m = p2.exec(U))) priceCands.push(+fix(m[1]));
+  const p1 = /(PRICE\s*\/?\s*GAL|PRICE\s*\/?\s*G|PPG|UNIT PRICE|PRICE|PR\/G|\$\/G)\b[^0-9\n]{0,8}(\d[.,]\d{2,3})/g;
+  while ((m = p1.exec(U))) priceCands.push(+fix(m[2]));
   const p3 = /@\s*\$?\s*(\d[.,]\d{2,3})/g;
   while ((m = p3.exec(U))) priceCands.push(+fix(m[1]));
-  const ppg = priceCands.find((p) => p >= 1 && p <= 9.99);
-  if (ppg != null) out.price = ppg;
+  const prices = priceCands.filter((p) => p >= 1 && p <= 9.99);
+  if (prices.length) out.price = prices[0];
 
   // --- total ---
   const totals = [];
@@ -245,18 +308,22 @@ function parseReceipt(text) {
   if (totals.length) out.total = Math.max(...totals);
 
   // --- reconcile numbers ---
-  if (out.gallons == null && out.total != null && out.price != null) out.gallons = round3(out.total / out.price);
-  if (out.price == null && out.total != null && out.gallons) {
-    const p = out.total / out.gallons; if (p >= 1 && p <= 9.99) out.price = Math.round(p * 1000) / 1000;
-  }
-  if (out.total == null && out.gallons != null && out.price != null) out.total = round2(out.gallons * out.price);
-  // if the "total" doesn't agree with gallons x price, trust gallons x price
-  if (out.total != null && out.gallons != null && out.price != null) {
-    const calc = out.gallons * out.price;
-    if (Math.abs(calc - out.total) > Math.max(0.6, calc * 0.08)) {
-      const alt = totals.find((t) => Math.abs(t - calc) <= Math.max(0.6, calc * 0.03));
-      out.total = alt != null ? alt : round2(calc);
+  // Prefer the first gallons/price/total combination that agrees (gallons x price = total, allowing for small discounts).
+  const agrees = (g, p, t) => Math.abs(g * p - t) <= Math.max(0.06, t * 0.03);
+  let matched = false;
+  for (const g of gals) {
+    for (const p of prices) {
+      const t = totals.find((x) => agrees(g, p, x));
+      if (t != null) { out.gallons = g; out.price = p; out.total = t; matched = true; break; }
     }
+    if (matched) break;
+  }
+  if (!matched) {
+    if (out.gallons == null && out.total != null && out.price != null) out.gallons = round3(out.total / out.price);
+    if (out.price == null && out.total != null && out.gallons) {
+      const p = out.total / out.gallons; if (p >= 1 && p <= 9.99) out.price = Math.round(p * 1000) / 1000;
+    }
+    if (out.total == null && out.gallons != null && out.price != null) out.total = round2(out.gallons * out.price);
   }
 
   // --- station ---
@@ -408,6 +475,8 @@ async function openEdit(r, photoBlob) {
   f.notes.value = r.notes || '';
   $('#edit-delete').hidden = isNew;
   $('#ocr-status').hidden = true;
+  fillPlaceLists(r.id);
+  $('#addr-hint').hidden = true;
   const url = photoBlob ? URL.createObjectURL(photoBlob) : await photoURL(r.photoId);
   $('#edit-photo-wrap').hidden = !url;
   $('#edit-rescan').hidden = !url;
@@ -426,6 +495,35 @@ function updateEstimate() {
     ? `Refund for this receipt: about ${money(g * rate)} (${(rate * 100).toFixed(1)}¢ × ${gal3(g)} gal). Claim period ${fy.label}.`
     : 'Purchases before October 1, 2021 are not eligible.';
   ['date', 'gallons', 'station', 'address'].forEach((n) => f[n].classList.toggle('missing', !f[n].value.trim()));
+}
+function uniquePlaceForStation(station, excludeId) {
+  const s = normAddr(station);
+  if (!s) return null;
+  const hits = knownPlaces(excludeId).filter((p) => p.station && normAddr(p.station) === s);
+  return hits.length === 1 ? hits[0] : null;
+}
+function fillPlaceLists(excludeId) {
+  const places = knownPlaces(excludeId);
+  $('#dl-stations').innerHTML = [...new Set(places.map((p) => p.station).filter(Boolean))].map((s) => `<option value="${esc(s)}">`).join('');
+  $('#dl-addresses').innerHTML = places.map((p) => `<option value="${esc(p.address)}">${esc(p.station)}</option>`).join('');
+}
+/* While typing: offer the saved spelling of a matching address, or the address for a station used at only one place. */
+function checkAddressHint() {
+  const f = $('#edit-form'); const hint = $('#addr-hint'); const id = state.editing && state.editing.id;
+  const addr = f.address.value.trim(); let place = null, msg = '';
+  if (addr) {
+    place = matchPlace(addr, id);
+    if (place && place.address === addr && (!place.station || place.station === f.station.value.trim())) place = null;
+    if (place) msg = 'You saved this station before as:';
+  } else if (f.station.value.trim()) {
+    place = uniquePlaceForStation(f.station.value, id);
+    if (place) msg = `Address you used for ${place.station}:`;
+  }
+  if (!place) { hint.hidden = true; return; }
+  hint.innerHTML = `${esc(msg)} <b>${esc(place.station ? place.station + ', ' : '')}${esc(place.address)}</b> `;
+  const use = document.createElement('button'); use.type = 'button'; use.className = 'linkbtn'; use.textContent = 'Use that';
+  use.onclick = () => { f.address.value = place.address; if (place.station) f.station.value = place.station; hint.hidden = true; updateEstimate(); };
+  hint.appendChild(use); hint.hidden = false;
 }
 async function runOcr(blob) {
   const st = $('#ocr-status');
@@ -450,6 +548,11 @@ async function runOcr(blob) {
     if (p.gallons != null) setF('gallons', gal3(p.gallons), 'gallons');
     if (p.price != null) setF('price', p.price, 'price');
     if (p.total != null) setF('total', p.total.toFixed(2), 'total');
+    // Use the same spelling as earlier receipts from this station, if there are any.
+    const read = { station: p.station, address: p.address };
+    let place = p.address ? matchPlace(p.address, state.editing.id) : null;
+    if (!place && !p.address && p.station) place = uniquePlaceForStation(p.station, state.editing.id);
+    if (place) { p.address = place.address; if (place.station) p.station = place.station; }
     if (p.station) setF('station', p.station, 'station');
     if (p.address) setF('address', p.address, 'address');
     if (p.fuel) {
@@ -462,6 +565,15 @@ async function runOcr(blob) {
     st.textContent = got.length
       ? `Filled in: ${got.join(', ')} (shaded blue). Please check them against the photo, and type anything missing.`
       : "Couldn't read this one. Type the details in by hand. Tip: lay the receipt flat in good light.";
+    const changed = place && (read.address !== place.address || (place.station && read.station !== place.station));
+    if (changed) {
+      const note = document.createElement('div'); note.className = 'match-note';
+      note.innerHTML = `📍 Matched a station you've used before (${place.count} receipt${place.count === 1 ? '' : 's'}), so the name and address are written the same way. `;
+      const undo = document.createElement('button'); undo.type = 'button'; undo.className = 'linkbtn'; undo.textContent = 'Undo';
+      undo.onclick = () => { f.station.value = read.station || ''; f.address.value = read.address || ''; note.remove(); updateEstimate(); checkAddressHint(); };
+      note.appendChild(undo); st.appendChild(note);
+    }
+    checkAddressHint();
   } catch (e) {
     console.error(e);
     st.className = 'ocr-status err';
@@ -881,6 +993,34 @@ function editVehicle(v) {
   d.showModal();
 }
 
+/* ---------------- tidy up station addresses ---------------- */
+function renderTidy() {
+  const el = $('#tidy-list');
+  const groups = knownPlaces().map((p) => {
+    const combos = new Map();
+    for (const id of p.ids) {
+      const r = state.receipts.find((x) => x.id === id);
+      const k = JSON.stringify([r.station || '', r.address]);
+      combos.set(k, (combos.get(k) || 0) + 1);
+    }
+    return { p, combos: [...combos.entries()].sort((a, b) => b[1] - a[1]) };
+  }).filter((g) => g.combos.length > 1);
+  if (!groups.length) { el.innerHTML = '<p class="muted">✅ All your station addresses are consistent.</p>'; return; }
+  el.innerHTML = `<p class="muted">${groups.length} station${groups.length === 1 ? '' : 's'} saved more than one way. Tap <b>Use this</b> on the version that's right, and every receipt from that station will be changed to match.</p>` +
+    groups.map((g, gi) => `<div class="tidy-group">${g.combos.map(([k, n], ci) => { const [s, a] = JSON.parse(k);
+      return `<div class="var"><div><b>${esc(s || '(no name)')}</b><br>${esc(a)}<br><span class="muted">${n} receipt${n === 1 ? '' : 's'}</span></div><button class="btn" type="button" data-g="${gi}" data-c="${ci}">Use this</button></div>`; }).join('')}</div>`).join('');
+  $$('button[data-g]', el).forEach((b) => b.addEventListener('click', async () => {
+    const g = groups[+b.dataset.g]; const [s, a] = JSON.parse(g.combos[+b.dataset.c][0]);
+    if (!confirm(`Change ${g.p.ids.length} receipts to:\n${s}\n${a}?`)) return;
+    for (const id of g.p.ids) {
+      const r = state.receipts.find((x) => x.id === id);
+      const nr = { ...r, address: a, station: s || r.station, updatedAt: Date.now() };
+      await putOne('receipts', nr); Object.assign(r, nr);
+    }
+    toast('Updated ' + g.p.ids.length + ' receipts'); renderTidy();
+  }));
+}
+
 /* ---------------- backup / restore ---------------- */
 function blobToDataURL(b) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); }); }
 async function dataURLToBlob(u) { return (await fetch(u)).blob(); }
@@ -919,6 +1059,10 @@ async function init() {
   $('#edit-form').addEventListener('input', (e) => { e.target.classList.remove('auto'); updateEstimate(); });
   $('#edit-cancel').addEventListener('click', () => { state.editing = null; pendingPhoto = null; show('receipts'); });
   $('#edit-delete').addEventListener('click', deleteEdit);
+  const ef = $('#edit-form');
+  ef.address.addEventListener('change', checkAddressHint);
+  ef.station.addEventListener('change', checkAddressHint);
+  $('#tidy-btn').addEventListener('click', renderTidy);
   $('#edit-rescan').addEventListener('click', async () => {
     const blob = pendingPhoto || (state.editing?.photoId && (await getOne('photos', state.editing.photoId))?.blob);
     if (blob) runOcr(blob);
@@ -961,4 +1105,4 @@ async function init() {
 }
 document.addEventListener('DOMContentLoaded', init);
 // exposed for testing
-window.__mofuel = { parseReceipt, rateFor, fyOf, fyInfo, fyStatus, fillOfficialForm, splitAddress };
+window.__mofuel = { parseReceipt, rateFor, fyOf, fyInfo, fyStatus, fillOfficialForm, splitAddress, sameAddress, matchPlace, knownPlaces };

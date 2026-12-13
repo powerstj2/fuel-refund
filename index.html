@@ -65,11 +65,14 @@
           <input name="total" inputmode="decimal" placeholder="29.34">
         </label>
         <label>Station (seller) name
-          <input name="station" placeholder="Casey's #1234" autocapitalize="words">
+          <input name="station" placeholder="Casey's #1234" autocapitalize="words" list="dl-stations">
         </label>
         <label>Station address
-          <input name="address" placeholder="123 Main St, Columbia, MO 65201" autocapitalize="words">
+          <input name="address" placeholder="123 Main St, Columbia, MO 65201" autocapitalize="words" list="dl-addresses">
         </label>
+        <div id="addr-hint" class="hint" hidden></div>
+        <datalist id="dl-stations"></datalist>
+        <datalist id="dl-addresses"></datalist>
         <label>Notes
           <input name="notes" placeholder="optional">
         </label>
@@ -97,6 +100,13 @@
         <p class="muted">Each vehicle gets its own worksheet on the claim. Only vehicles of 26,000 lb gross weight or less qualify.</p>
         <div id="vehicle-list"></div>
         <button class="btn" id="add-vehicle" type="button">＋ Add vehicle</button>
+      </div>
+
+      <div class="card">
+        <h2>Station addresses</h2>
+        <p class="muted">Finds stations whose address was saved more than one way (for example "Granville Drive" and "Granville Dr"), so you can make them all match.</p>
+        <button class="btn" id="tidy-btn" type="button">🔎 Check for mismatched addresses</button>
+        <div id="tidy-list"></div>
       </div>
 
       <div class="card">
