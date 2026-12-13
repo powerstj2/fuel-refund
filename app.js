@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.3';
+const APP_VERSION = '1.3.4';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -279,7 +279,12 @@ function parseReceipt(text) {
   while ((m = r3.exec(U))) tryDate(m[3], MONTHS[m[1]], m[2], m.index);
   const r4 = /\b(\d{1,2})[\s\-]?(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[\s\-,]*(\d{4}|\d{2})\b/g;
   while ((m = r4.exec(U))) tryDate(m[3], MONTHS[m[2]], m[1], m.index);
-  if (dates.length) out.date = dates.sort((a, b) => a[0] - b[0])[0][1];
+  // Many receipts print the date twice: go with the date read most often (ties: the first one printed).
+  if (dates.length) {
+    dates.sort((a, b) => a[0] - b[0]);
+    const votes = new Map(); for (const [, s] of dates) votes.set(s, (votes.get(s) || 0) + 1);
+    out.date = dates.reduce((best, [, s]) => (votes.get(s) > votes.get(best) ? s : best), dates[0][1]);
+  }
 
   // --- gallons ---
   // Strongest first: "20.432 Gallons @ $5.749/Gal" (Circle K and many others) gives both numbers at once.
@@ -525,7 +530,8 @@ async function openEdit(r, photoBlob, ocrSource) {
   if (url) $('#edit-photo').src = url;
   updateEstimate();
   show('edit');
-  if (photoBlob) runOcr(ocrSource || photoBlob); // read the full-size original; store the smaller copy
+  // Read the same copy "Read photo again" uses (that reads dates most reliably); the full-size original is a backup for anything missed.
+  if (photoBlob) runOcr(photoBlob, ocrSource && ocrSource !== photoBlob ? ocrSource : null);
 }
 function updateEstimate() {
   const f = $('#edit-form');
@@ -567,20 +573,31 @@ function checkAddressHint() {
   use.onclick = () => { f.address.value = place.address; if (place.station) f.station.value = place.station; hint.hidden = true; updateEstimate(); };
   hint.appendChild(use); hint.hidden = false;
 }
-async function runOcr(blob) {
+async function runOcr(blob, closerLook) {
   const st = $('#ocr-status');
   st.hidden = false; st.className = 'ocr-status'; st.textContent = 'Reading the receipt on your phone… (the first time takes longer)';
   try {
     if (typeof Tesseract === 'undefined') throw new Error('Reader not loaded');
+    let phase = 'Reading the receipt';
     const worker = await getOcrWorker((m) => {
-      if (m.status === 'recognizing text') st.textContent = `Reading the receipt… ${Math.round(m.progress * 100)}%`;
+      if (m.status === 'recognizing text') st.textContent = `${phase}… ${Math.round(m.progress * 100)}%`;
       else if (m.status) st.textContent = 'Getting ready to read… ' + (m.progress ? Math.round(m.progress * 100) + '%' : '');
     });
-    const canvas = await prepForOcr(blob);
-    const { data } = await worker.recognize(canvas);
+    const { data } = await worker.recognize(await prepForOcr(blob));
     if (!state.editing) return;
-    state.editing.ocrText = data.text;
-    const p = parseReceipt(data.text);
+    let text = data.text;
+    const p = parseReceipt(text);
+    // If something is missing, take a second, closer look at the full-size photo and fill in only what was missing.
+    const missing = ['date', 'gallons', 'price', 'address'].filter((k) => p[k] == null);
+    if (closerLook && missing.length) {
+      phase = 'Taking a closer look';
+      const second = await worker.recognize(await prepForOcr(closerLook));
+      if (!state.editing) return;
+      const p2 = parseReceipt(second.data.text);
+      for (const k of Object.keys(p2)) if (p[k] == null && p2[k] != null) p[k] = p2[k];
+      text += '\n----\n' + second.data.text;
+    }
+    state.editing.ocrText = text;
     const f = $('#edit-form'); const got = [];
     const setF = (name, val, label) => {
       if (val == null || val === '') return;
