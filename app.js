@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -1048,6 +1048,25 @@ async function restoreBackup(ev) {
   } catch (e) { alert('Could not restore: ' + e.message); }
 }
 
+/* ---------------- updates ---------------- */
+let swReg = null;
+async function checkForUpdate() {
+  toast('Checking for updates…');
+  try {
+    const txt = await (await fetch('app.js?check=' + Date.now(), { cache: 'no-store' })).text();
+    const latest = (txt.match(/APP_VERSION = '([^']+)'/) || [])[1];
+    if (!latest) throw new Error('could not read the version');
+    if (latest === APP_VERSION) { toast(`You have the latest version (${APP_VERSION}).`); return; }
+    toast(`Updating to version ${latest}…`, 6000);
+    // Throw away the stored copy of the app's files (never your receipts), then load fresh ones.
+    if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
+    if (swReg) await swReg.update().catch(() => {});
+    setTimeout(() => location.reload(), 1500);
+  } catch (e) {
+    toast("Couldn't check for updates. Are you online?", 4000);
+  }
+}
+
 /* ---------------- wire up ---------------- */
 async function init() {
   await loadAll();
@@ -1100,7 +1119,17 @@ async function init() {
   $('#sheet-share').addEventListener('click', shareSheet);
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    const hadController = !!navigator.serviceWorker.controller;
+    // When a new version takes over, reload once so you see it right away.
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !window.__reloading) { window.__reloading = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      swReg = reg;
+      // iPhone home-screen apps often resume instead of restarting, so also check when the app comes back to the front.
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+    }).catch((e) => console.warn('SW', e));
+  }
+  $('#update-btn').addEventListener('click', checkForUpdate);
   show('receipts');
 }
 document.addEventListener('DOMContentLoaded', init);
