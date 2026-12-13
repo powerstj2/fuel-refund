@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MO Fuel Refund</title>
+<meta name="theme-color" content="#14532d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Fuel Refund">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <h1 id="title">Receipts</h1>
+  </header>
+
+  <main>
+    <!-- RECEIPTS -->
+    <section id="view-receipts" class="view">
+      <div id="banner"></div>
+      <div class="capture-row">
+        <label class="btn big primary">
+          📷 Snap a receipt
+          <input id="cam-input" type="file" accept="image/*" capture="environment" hidden>
+        </label>
+        <div class="row2">
+          <label class="btn">
+            🖼️ From Photos
+            <input id="lib-input" type="file" accept="image/*" hidden>
+          </label>
+          <button class="btn" id="manual-btn" type="button">✏️ Type it in</button>
+        </div>
+      </div>
+      <div id="receipt-list"></div>
+    </section>
+
+    <!-- EDIT RECEIPT -->
+    <section id="view-edit" class="view" hidden>
+      <div id="edit-photo-wrap" class="photo-wrap" hidden>
+        <img id="edit-photo" alt="Receipt photo">
+      </div>
+      <div id="ocr-status" class="ocr-status" hidden></div>
+      <form id="edit-form" autocomplete="off">
+        <label>Date of purchase
+          <input type="date" name="date" required>
+        </label>
+        <label>Vehicle
+          <select name="vehicleId" required></select>
+        </label>
+        <div class="grid2">
+          <label>Gallons
+            <input name="gallons" inputmode="decimal" placeholder="10.123" required>
+          </label>
+          <label>Price per gallon ($)
+            <input name="price" inputmode="decimal" placeholder="2.899">
+          </label>
+        </div>
+        <label>Total paid ($)
+          <input name="total" inputmode="decimal" placeholder="29.34">
+        </label>
+        <label>Station (seller) name
+          <input name="station" placeholder="Casey's #1234" autocapitalize="words">
+        </label>
+        <label>Station address
+          <input name="address" placeholder="123 Main St, Columbia, MO 65201" autocapitalize="words">
+        </label>
+        <label>Notes
+          <input name="notes" placeholder="optional">
+        </label>
+        <p class="estimate" id="edit-estimate"></p>
+        <div class="btn-row">
+          <button type="submit" class="btn primary">Save receipt</button>
+          <button type="button" class="btn" id="edit-cancel">Cancel</button>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn" id="edit-rescan" hidden>🔁 Read photo again</button>
+          <button type="button" class="btn danger" id="edit-delete" hidden>Delete receipt</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- CLAIMS -->
+    <section id="view-claims" class="view" hidden>
+      <div id="claims"></div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="view-settings" class="view" hidden>
+      <div class="card">
+        <h2>Vehicles</h2>
+        <p class="muted">Each vehicle gets its own worksheet on the claim. Only vehicles of 26,000 lb gross weight or less qualify.</p>
+        <div id="vehicle-list"></div>
+        <button class="btn" id="add-vehicle" type="button">＋ Add vehicle</button>
+      </div>
+
+      <div class="card">
+        <h2>Your name and address</h2>
+        <p class="muted">Printed at the top of your worksheet. Stays on this phone only. (The app never asks for your Social Security number; you enter that on the state's site when you file.)</p>
+        <form id="profile-form" autocomplete="on">
+          <label>Name <input name="name" autocomplete="name"></label>
+          <label>Street <input name="street" autocomplete="street-address"></label>
+          <div class="grid3">
+            <label>City <input name="city" autocomplete="address-level2"></label>
+            <label>State <input name="state" autocomplete="address-level1" maxlength="2"></label>
+            <label>ZIP <input name="zip" inputmode="numeric" autocomplete="postal-code"></label>
+          </div>
+          <div class="grid2">
+            <label>Phone (optional) <input name="phone" type="tel" autocomplete="tel"></label>
+            <label>Email (optional) <input name="email" type="email" autocomplete="email"></label>
+          </div>
+          <button class="btn primary" type="submit">Save</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>Reminders</h2>
+        <p class="muted">Adds yearly reminders to your iPhone Calendar: when filing opens on July 1, on September 1, and a last call on September 23. The deadline is September 30. Nothing is shared; the reminders are an ordinary calendar file.</p>
+        <a class="btn" id="ics-link" href="reminders.ics">📅 Add reminders to Calendar</a>
+      </div>
+
+      <div class="card">
+        <h2>Backup</h2>
+        <p class="muted">Your receipts live only in this app on this phone. Make a backup file now and then, and save it to Files, iCloud Drive, or wherever you keep things. Nothing is uploaded automatically.</p>
+        <label class="check"><input type="checkbox" id="backup-photos" checked> Include receipt photos (bigger file)</label>
+        <div class="btn-row">
+          <button class="btn primary" id="backup-btn" type="button">⬆️ Make backup file</button>
+          <label class="btn">⬇️ Restore from backup
+            <input id="restore-input" type="file" accept=".json,application/json" hidden>
+          </label>
+        </div>
+        <p class="muted small" id="storage-info"></p>
+      </div>
+
+      <div class="card">
+        <h2>Refund rate</h2>
+        <p class="muted">The refund is the part of Missouri's gas tax above the old 17¢ rate. From July 1, 2025 that's 12.5¢ a gallon (29.5¢ − 17¢). Earlier years use the state's lower rates automatically. If the legislature changes it, update the rate for July 2026 onward here.</p>
+        <label>Refund per gallon for purchases on or after July 1, 2026 ($)
+          <input id="future-rate" inputmode="decimal">
+        </label>
+        <button class="btn" id="save-rate" type="button">Save rate</button>
+      </div>
+
+      <div class="card">
+        <h2>Official form</h2>
+        <p class="muted">The app fills in Form 4923-H (Revised 09-2026). If the state publishes a newer version, download it from dor.mo.gov/forms to your phone and load it here. Then check the filled form carefully, because a redesigned form may not fill correctly.</p>
+        <p class="small" id="form-info"></p>
+        <div class="btn-row">
+          <label class="btn">📥 Load newer form PDF
+            <input id="form-input" type="file" accept="application/pdf,.pdf" hidden>
+          </label>
+          <button class="btn" id="form-reset" type="button" hidden>Use built-in form</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>About</h2>
+        <p class="muted small">Unofficial helper for the Missouri Department of Revenue Form 4923-H (Highway Use Motor Fuel Refund Claim for Rate Increases). Receipts are read on the phone itself; no photo or data leaves the device unless you share or back it up. Check the rules each year at dor.mo.gov.</p>
+        <p class="muted small" id="version"></p>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button data-view="receipts" class="active" type="button"><span>🧾</span>Receipts</button>
+    <button data-view="claims" type="button"><span>💵</span>Claims</button>
+    <button data-view="settings" type="button"><span>⚙️</span>Settings</button>
+  </nav>
+</div>
+
+<!-- Vehicle dialog -->
+<dialog id="vehicle-dialog">
+  <form id="vehicle-form" method="dialog">
+    <h2>Vehicle</h2>
+    <label>Nickname <input name="name" placeholder="Blue Silverado" required></label>
+    <div class="grid3">
+      <label>Year <input name="year" inputmode="numeric" maxlength="4"></label>
+      <label>Make <input name="make" autocapitalize="words"></label>
+      <label>Model <input name="model" autocapitalize="words"></label>
+    </div>
+    <label>VIN (17 characters, on your registration or insurance card)
+      <input name="vin" maxlength="17" autocapitalize="characters" spellcheck="false">
+    </label>
+    <label>Fuel
+      <select name="fuel">
+        <option value="gasoline">Gasoline</option>
+        <option value="diesel">Clear diesel</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="under26k" checked> Gross weight is 26,000 lb or less</label>
+    <div class="btn-row">
+      <button class="btn primary" value="save">Save</button>
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+    </div>
+    <button class="btn danger" value="delete" id="vehicle-delete" formnovalidate hidden>Delete vehicle</button>
+  </form>
+</dialog>
+
+<!-- Photo viewer -->
+<div id="viewer" hidden><img id="viewer-img" alt="Receipt photo"><button class="btn" id="viewer-close" type="button">Close</button></div>
+
+<!-- Worksheet preview -->
+<div id="sheet-overlay" hidden>
+  <div class="sheet-bar">
+    <button class="btn" id="sheet-close" type="button">Close</button>
+    <button class="btn" id="sheet-share" type="button">Share</button>
+    <button class="btn primary" id="sheet-print" type="button">Print / PDF</button>
+  </div>
+  <div id="sheet"></div>
+</div>
+
+<div id="toast" hidden></div>
+
+<script src="ocr/tesseract.min.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>

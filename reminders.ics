@@ -1,0 +1,51 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//MO Fuel Refund//EN
+CALSCALE:GREGORIAN
+X-WR-CALNAME:MO Fuel Refund
+BEGIN:VEVENT
+UID:open@mo-fuel-refund.local
+DTSTAMP:20261213T120000Z
+DTSTART;VALUE=DATE:20270701
+DURATION:P1D
+RRULE:FREQ=YEARLY
+SUMMARY:MO fuel tax refund: filing opens
+DESCRIPTION:Missouri motor fuel tax refund claims (Form 4923-H) for last July-June are accepted July 1 to September 30. Open the Fuel Refund app > Claims.
+TRANSP:TRANSPARENT
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:MO fuel tax refund: filing opens
+TRIGGER:PT9H
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:sep1@mo-fuel-refund.local
+DTSTAMP:20261213T120000Z
+DTSTART;VALUE=DATE:20270901
+DURATION:P1D
+RRULE:FREQ=YEARLY
+SUMMARY:MO fuel tax refund due Sept 30
+DESCRIPTION:Reminder: file your Missouri motor fuel tax refund claim by September 30. Open the Fuel Refund app > Claims.
+TRANSP:TRANSPARENT
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:MO fuel tax refund due Sept 30
+TRIGGER:PT9H
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:last@mo-fuel-refund.local
+DTSTAMP:20261213T120000Z
+DTSTART;VALUE=DATE:20270923
+DURATION:P1D
+RRULE:FREQ=YEARLY
+SUMMARY:LAST CALL: MO fuel tax refund due Sept 30
+DESCRIPTION:One week left to file your Missouri motor fuel tax refund claim. Open the Fuel Refund app > Claims.
+TRANSP:TRANSPARENT
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:LAST CALL: MO fuel tax refund due Sept 30
+TRIGGER:PT9H
+END:VALARM
+END:VEVENT
+END:VCALENDAR
