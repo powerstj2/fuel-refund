@@ -3,7 +3,7 @@
    except loading the app's own files from the site it is installed from. */
 'use strict';
 
-const APP_VERSION = '1.3.4';
+const APP_VERSION = '1.3.5';
 
 /* ---------------- Missouri rules ----------------
    Refund = Missouri tax rate on the purchase date minus the old 17-cent rate
@@ -214,12 +214,34 @@ function getOcrWorker(onProgress) {
   ocrWorkerP._cb = onProgress;
   return ocrWorkerP;
 }
-async function prepForOcr(blob) {
+async function prepForOcr(blob, crop) {
   const img = await blobToImage(blob);
   const scale = Math.min(1, 3000 / Math.max(img.width, img.height)); // more detail helps narrow receipts in big photos
-  const c = document.createElement('canvas');
+  let c = document.createElement('canvas');
   c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-  const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
+  let g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
+  if (crop) {
+    // Receipts photographed on lined notebook paper: keep only the widest band of columns with no blue ruled lines
+    // (the receipt), so handwriting beside it isn't read as part of it.
+    const W = c.width, H = c.height, d0 = g.getImageData(0, 0, W, H).data;
+    const clean = [];
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      for (let y = 0; y < H; y += 2) { const i = (y * W + x) * 4; if (d0[i + 2] - d0[i] > 45 && d0[i + 2] - d0[i + 1] > 15) n++; }
+      clean.push(n / (H / 2) < 0.004);
+    }
+    let best = null, cur = -1;
+    for (let x = 0; x <= W; x++) {
+      if (x < W && clean[x]) { if (cur < 0) cur = x; }
+      else if (cur >= 0) { if (!best || x - 1 - cur > best[1] - best[0]) best = [cur, x - 1]; cur = -1; }
+    }
+    if (best && best[1] - best[0] >= W * 0.2 && best[1] - best[0] <= W * 0.95) {
+      const pad = Math.round(W * 0.01), x0 = best[0] + pad, cw = best[1] - pad - x0 + 1;
+      const c2 = document.createElement('canvas'); c2.width = cw; c2.height = H;
+      c2.getContext('2d').drawImage(c, x0, 0, cw, H, 0, 0, cw, H);
+      c = c2; g = c.getContext('2d');
+    }
+  }
   const px = g.getImageData(0, 0, c.width, c.height); const d = px.data;
   for (let i = 0; i < d.length; i += 4) {
     let y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
@@ -271,7 +293,7 @@ function parseReceipt(text) {
   };
   let m;
   // also handles a date run into the time with no space: "7/23/202617:51"
-  const r1 = /(?:^|[^\d])(\d{1,2})[\/\-.](\d{1,2})[\/\-.](2\d{3}|\d{2}(?!\d))/g;
+  const r1 = /(?:^|[^\d])(\d{1,2}) ?[\/\-.] ?(\d{1,2}) ?[\/\-.] ?(2\d{3}|\d{2}(?!\d))/g; // "10/ 20/2026" too
   while ((m = r1.exec(U))) tryDate(m[3], m[1], m[2], m.index);
   const r2 = /\b(20\d{2})[\/\-.](\d{1,2})[\/\-.](\d{1,2})\b/g;
   while ((m = r2.exec(U))) tryDate(m[1], m[2], m[3], m.index);
@@ -294,6 +316,13 @@ function parseReceipt(text) {
   // "12.345 GAL" / "12.345G": number right before the unit
   const kw2 = /(\d{1,3}[.,]\d{2,3})\s*(GALLONS|GALLON|GALS|GAL|G)\b/g;
   while ((m = kw2.exec(U))) galCands.push(+fix(m[1]));
+  // "REGULAR 6.810G" with the G misread as 6 ("6.8106")
+  // (any line without a price on it, since the fuel name itself is often misread: "FEGULAR")
+  for (const line of U.split('\n')) {
+    if (/\$|PRICE|\/|TOTAL|@/.test(line)) continue;
+    const g = line.match(/(?:^|\s)(\d{1,3}[.,]\d{3})[6G](?!\d)/);
+    if (g) galCands.push(+fix(g[1]));
+  }
   // "GALLONS 12.345" / "VOLUME: 12.345": unit word, then the number (but never across "@" or "$", which start a price)
   const kw1 = /(GALLONS|GALLON|GALS|GAL|VOLUME|VOL|QTY|QUANTITY)\b[^0-9\n@$]{0,12}(\d{1,3}[.,]\d{1,3})/g;
   while ((m = kw1.exec(U))) {
@@ -327,14 +356,22 @@ function parseReceipt(text) {
   // --- reconcile numbers ---
   // Prefer the first gallons/price/total combination that agrees (gallons x price = total, allowing for small discounts).
   const agrees = (g, p, t) => Math.abs(g * p - t) <= Math.max(0.06, t * 0.03);
+  const exact = (g, p, t) => Math.abs(g * p - t) <= 0.015;   // matches to the cent
+  // Slashed zeros read as 8: "6.818" may really be 6.810
+  const zv = (n, dec) => { const s = n.toFixed(dec); const v = new Set([s.replace(/8/g, '0')]); for (let i = 0; i < s.length; i++) if (s[i] === '8') v.add(s.slice(0, i) + '0' + s.slice(i + 1)); v.delete(s); return [...v].map(Number); };
   let matched = false;
-  for (const g of gals) {
-    for (const p of prices) {
-      const t = totals.find((x) => agrees(g, p, x));
-      if (t != null) { out.gallons = g; out.price = p; out.total = t; matched = true; break; }
+  const tryCombos = (gs, ps, ok) => {
+    for (const g of gs) for (const p of ps) {
+      const t = totals.find((x) => ok(g, p, x));
+      if (t != null) { out.gallons = g; out.price = p; out.total = t; return true; }
     }
-    if (matched) break;
-  }
+    return false;
+  };
+  const galsAlt = [...new Set(gals.flatMap((g) => zv(g, 3)))], pricesAlt = [...new Set(prices.flatMap((p) => zv(p, 3)))];
+  matched = tryCombos(gals, prices, exact)
+    || tryCombos([...gals, ...galsAlt], [...prices, ...pricesAlt], exact)
+    || tryCombos(gals, prices, agrees);
+  out._agree = matched;
   if (!matched) {
     if (out.gallons == null && out.total != null && out.price != null) out.gallons = round3(out.total / out.price);
     if (out.price == null && out.total != null && out.gallons) {
@@ -346,17 +383,20 @@ function parseReceipt(text) {
   // --- address ---
   // City + state + ZIP. Missouri ZIPs are 63xxx-65xxx; the city may run into "MO" ("WentzvilleMO 63385").
   const cityZipRe = /([A-Za-z][A-Za-z .'-]*?)\s*,?\s*(?:MO|M0|MISSOURI)\.?,?\s*(6[3-5]\d{3})(?:-\d{4})?(?!\d)/i;
-  const cityLooseRe = /([A-Za-z][A-Za-z .'-]*?),?\s+(?:MO|MISSOURI)\b\.?/i;
+  const cityLooseRe = /([A-Za-z][A-Za-z .'-]*?),?\s+(?:MO|M0|MISSOURI)\b\.?/i;
+  const cityMdRe = /([A-Za-z][A-Za-z .'-]*?)\s*,\s*MD\b/i; // "MO" misread as "MD": only trusted with a Missouri ZIP on the next line
   let cityIdx = lines.findIndex((l) => cityZipRe.test(l));
   let cityPart = '';
   if (cityIdx >= 0) { const c = lines[cityIdx].match(cityZipRe); cityPart = `${titleCase(c[1].replace(/[\s,]+$/, '').trim())}, MO ${c[2]}`; }
   else {
+    // ZIP printed on the next line, possibly misread ("BS262" for 65262)
+    const nextZip = (i) => (lines[i + 1] || '').split(' ').map(zipFix).find(Boolean);
     cityIdx = lines.findIndex((l) => cityLooseRe.test(l));
-    if (cityIdx >= 0) {
-      cityPart = `${titleCase(lines[cityIdx].match(cityLooseRe)[1].trim())}, MO`;
-      // ZIP printed on the next line, possibly misread ("BS262" for 65262)
-      const nextTok = (lines[cityIdx + 1] || '').split(' ')[0];
-      const zip = zipFix(nextTok);
+    let cm = cityIdx >= 0 ? lines[cityIdx].match(cityLooseRe) : null;
+    if (!cm) { cityIdx = lines.findIndex((l, i) => cityMdRe.test(l) && nextZip(i)); cm = cityIdx >= 0 ? lines[cityIdx].match(cityMdRe) : null; }
+    if (cm) {
+      cityPart = `${titleCase(cm[1].trim())}, MO`;
+      const zip = nextZip(cityIdx);
       if (zip) cityPart += ' ' + zip;
     }
   }
@@ -369,7 +409,7 @@ function parseReceipt(text) {
         const toks = s[0].trim().split(' ');
         const wordy = toks.filter((t) => /[A-Za-z]/.test(t));
         if (wordy.filter((t) => !/[a-z]/.test(t)).length > wordy.length / 2) while (toks.length > 2 && /[a-z]/.test(toks[toks.length - 1])) toks.pop();
-        street = titleCase(toks.join(' ')); streetIdx = i; break;
+        street = titleCase(toks.join(' ')).replace(/\b([NSEW])\1\b/gi, (x) => x[0].toUpperCase()); streetIdx = i; break; // "Ww" -> "W"
       }
     }
     if (cityPart.replace(/,? MO.*/, '').length >= 2) out.address = [street, cityPart].filter(Boolean).join(', ');
@@ -530,8 +570,7 @@ async function openEdit(r, photoBlob, ocrSource) {
   if (url) $('#edit-photo').src = url;
   updateEstimate();
   show('edit');
-  // Read the same copy "Read photo again" uses (that reads dates most reliably); the full-size original is a backup for anything missed.
-  if (photoBlob) runOcr(photoBlob, ocrSource && ocrSource !== photoBlob ? ocrSource : null);
+  if (photoBlob) runOcr(photoBlob); // same copy "Read photo again" uses, so both give the same result
 }
 function updateEstimate() {
   const f = $('#edit-form');
@@ -573,7 +612,7 @@ function checkAddressHint() {
   use.onclick = () => { f.address.value = place.address; if (place.station) f.station.value = place.station; hint.hidden = true; updateEstimate(); };
   hint.appendChild(use); hint.hidden = false;
 }
-async function runOcr(blob, closerLook) {
+async function runOcr(blob) {
   const st = $('#ocr-status');
   st.hidden = false; st.className = 'ocr-status'; st.textContent = 'Reading the receipt on your phone… (the first time takes longer)';
   try {
@@ -586,17 +625,23 @@ async function runOcr(blob, closerLook) {
     const { data } = await worker.recognize(await prepForOcr(blob));
     if (!state.editing) return;
     let text = data.text;
-    const p = parseReceipt(text);
-    // If something is missing, take a second, closer look at the full-size photo and fill in only what was missing.
-    const missing = ['date', 'gallons', 'price', 'address'].filter((k) => p[k] == null);
-    if (closerLook && missing.length) {
+    let p = parseReceipt(text);
+    // If anything is missing or doubtful, take a second look with the photo cropped to just the receipt, then keep the best of both.
+    const addrScore = (a) => (a ? 1 + (/^\d/.test(a) ? 2 : 0) + (/\b6[3-5]\d{3}\b/.test(a) ? 1 : 0) : 0);
+    const needMore = ['date', 'gallons', 'price', 'total'].some((k) => p[k] == null) || !p._agree || addrScore(p.address) < 4;
+    if (needMore) {
       phase = 'Taking a closer look';
-      const second = await worker.recognize(await prepForOcr(closerLook));
+      const second = await worker.recognize(await prepForOcr(blob, true));
       if (!state.editing) return;
-      const p2 = parseReceipt(second.data.text);
-      for (const k of Object.keys(p2)) if (p[k] == null && p2[k] != null) p[k] = p2[k];
-      text += '\n----\n' + second.data.text;
+      const t2 = second.data.text;
+      const p2 = parseReceipt(t2), both = parseReceipt(text + '\n' + t2);
+      const merged = { ...p2, ...p };                      // first read wins; the second fills gaps
+      if (both._agree && !p._agree) { merged.gallons = both.gallons; merged.price = both.price; merged.total = both.total; }
+      if (addrScore(p2.address) > addrScore(p.address)) merged.address = p2.address;
+      if (!p.date && both.date) merged.date = both.date;
+      p = merged; text += '\n----\n' + t2;
     }
+    delete p._agree;
     state.editing.ocrText = text;
     const f = $('#edit-form'); const got = [];
     const setF = (name, val, label) => {
